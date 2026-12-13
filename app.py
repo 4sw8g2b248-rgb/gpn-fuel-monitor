@@ -539,22 +539,60 @@ def collect_text_values(node):
     return values
 
 
-def station_is_sverdlovsk(station):
-    all_text = " ".join(collect_text_values(station)).lower()
+def normalize_region_id(value):
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
-    if "свердлов" in all_text:
-        return True, "region_text"
 
+def find_sverdlovsk_region_ids(stations_data):
+    """Find Sverdlovsk Oblast IDs only in the API's regions directory."""
+    regions = stations_data.get("regions") or []
+    matches = []
+    ids = set()
+
+    if not isinstance(regions, list):
+        regions = []
+
+    for region in regions:
+        if not isinstance(region, dict):
+            continue
+
+        text = " ".join(collect_text_values(region)).lower()
+        if "свердлов" not in text:
+            continue
+
+        region_id = None
+        for key in (
+            "id",
+            "region_id",
+            "regionId",
+            "value",
+        ):
+            candidate = region.get(key)
+            if candidate is not None and not isinstance(candidate, (dict, list)):
+                region_id = normalize_region_id(candidate)
+                if region_id:
+                    break
+
+        matches.append(
+            {
+                "region_id": region_id,
+                "raw": region,
+            }
+        )
+
+        if region_id:
+            ids.add(region_id)
+
+    return ids, matches, len(regions)
+
+
+def exact_city_fallback(station):
+    """Emergency fallback only if the API regions directory cannot be parsed."""
     city = str(station.get("city") or "").strip().lower()
-    address = str(station.get("address") or "").strip().lower()
-    name = str(station.get("name") or "").strip().lower()
-    haystack = f"{city} {address} {name}"
-
-    for token in SVERDLOVSK_CITY_TOKENS:
-        if token in haystack:
-            return True, "city_fallback"
-
-    return False, None
+    return city in SVERDLOVSK_CITY_TOKENS
 
 
 def scan_station_delivery(opener, station, deadline):
@@ -564,9 +602,13 @@ def scan_station_delivery(opener, station, deadline):
     base_result = {
         "number": number,
         "gpnazsid": gpnazsid,
+        "station_id": station.get("id"),
+        "region_id": station.get("region_id"),
         "name": station.get("name"),
         "city": station.get("city"),
         "address": station.get("address"),
+        "latitude": station.get("latitude"),
+        "longitude": station.get("longitude"),
         "open": station.get("open"),
         "fuel_records": 0,
         "delivery_key_present": 0,
@@ -596,7 +638,6 @@ def scan_station_delivery(opener, station, deadline):
 
     for record in iter_fuel_records(response["data"]):
         record_id = fuel_record_id(record)
-        # В одной карточке один и тот же объект иногда может встречаться вложенно.
         dedupe_key = (
             record_id,
             json.dumps(record.get("rest") or {}, sort_keys=True, ensure_ascii=False),
@@ -612,8 +653,7 @@ def scan_station_delivery(opener, station, deadline):
         if "delivery" in rest:
             base_result["delivery_key_present"] += 1
             raw = rest.get("delivery")
-            raw_key = repr(raw)
-            delivery_values[raw_key] += 1
+            delivery_values[repr(raw)] += 1
         else:
             raw = None
             delivery_values["<KEY_ABSENT>"] += 1
@@ -660,37 +700,71 @@ def run_sverdlovsk_scan():
             "message": station_list_response["message"],
         }
 
-    all_stations = station_list_response["data"].get("stations", [])
-    # Сначала используем явный регион из данных GPN. Если таких записей
-    # достаточно, резервный фильтр по названиям городов вообще не применяем,
-    # чтобы не захватить одноимённые города из других регионов.
-    explicit_region = []
-    city_fallback = []
+    stations_data = station_list_response["data"]
+    all_stations = stations_data.get("stations", [])
 
-    for station in all_stations:
-        all_text = " ".join(collect_text_values(station)).lower()
-        if "свердлов" in all_text:
-            item = dict(station)
-            item["_sverdlovsk_filter_method"] = "region_text"
-            explicit_region.append(item)
-            continue
+    region_ids, region_matches, regions_received = find_sverdlovsk_region_ids(
+        stations_data
+    )
 
-        matched, method = station_is_sverdlovsk(station)
-        if matched and method == "city_fallback":
-            item = dict(station)
-            item["_sverdlovsk_filter_method"] = "city_fallback"
-            city_fallback.append(item)
+    candidates = []
+    candidate_strategy = "region_id"
 
-    if len(explicit_region) >= 5:
-        candidates = explicit_region
-        candidate_strategy = "explicit_region_text"
+    if region_ids:
+        for station in all_stations:
+            station_region_id = normalize_region_id(station.get("region_id"))
+            if station_region_id in region_ids:
+                item = dict(station)
+                item["_sverdlovsk_filter_method"] = "region_id"
+                candidates.append(item)
     else:
-        candidates = explicit_region + city_fallback
-        candidate_strategy = "region_text_plus_city_fallback"
+        # Аварийный резерв: точное совпадение поля city, без поиска подстрок
+        # по всей карточке АЗС. В итоговом JSON будет явно указано, что
+        # сработал fallback, чтобы такой результат не принять за окончательный.
+        candidate_strategy = "exact_city_fallback"
+        for station in all_stations:
+            if exact_city_fallback(station):
+                item = dict(station)
+                item["_sverdlovsk_filter_method"] = "exact_city_fallback"
+                candidates.append(item)
+
+    # Защита от случайных дублей в списке API.
+    unique = {}
+    for station in candidates:
+        key = (
+            station.get("id"),
+            station.get("GPNAZSID"),
+            str(station.get("PNPONumber") or "").strip(),
+        )
+        unique[key] = station
+    candidates = list(unique.values())
 
     filter_methods = Counter(
         item.get("_sverdlovsk_filter_method")
         for item in candidates
+    )
+
+    selected_stations = sorted(
+        [
+            {
+                "station_id": station.get("id"),
+                "gpnazsid": station.get("GPNAZSID"),
+                "number": normalize_station_number(
+                    station.get("PNPONumber")
+                ).zfill(3),
+                "region_id": station.get("region_id"),
+                "city": station.get("city"),
+                "address": station.get("address"),
+                "latitude": station.get("latitude"),
+                "longitude": station.get("longitude"),
+                "open": station.get("open"),
+            }
+            for station in candidates
+        ],
+        key=lambda item: (
+            str(item.get("city") or ""),
+            str(item.get("number") or ""),
+        ),
     )
 
     checked = []
@@ -721,9 +795,13 @@ def run_sverdlovsk_scan():
                             station.get("PNPONumber")
                         ).zfill(3),
                         "gpnazsid": station.get("GPNAZSID"),
+                        "station_id": station.get("id"),
+                        "region_id": station.get("region_id"),
                         "name": station.get("name"),
                         "city": station.get("city"),
                         "address": station.get("address"),
+                        "latitude": station.get("latitude"),
+                        "longitude": station.get("longitude"),
                         "error": f"{type(error).__name__}: {error}",
                         "fuel_records": 0,
                         "delivery_key_present": 0,
@@ -739,7 +817,12 @@ def run_sverdlovsk_scan():
         except TimeoutError:
             timed_out = True
 
-    checked.sort(key=lambda item: (str(item.get("city") or ""), item.get("number") or ""))
+    checked.sort(
+        key=lambda item: (
+            str(item.get("city") or ""),
+            str(item.get("number") or ""),
+        )
+    )
 
     total_fuel_records = sum(item.get("fuel_records", 0) for item in checked)
     delivery_key_present = sum(
@@ -788,16 +871,27 @@ def run_sverdlovsk_scan():
             if fuel.get("tracked_by_bot"):
                 tracked_effective_records.append(item)
 
-    if effective_records:
+    if candidate_strategy != "region_id":
         conclusion = (
-            "Статус В ПУТИ в API Газпромнефти существует: "
-            "найдены записи, где топливо отсутствует, но delivery положительный."
+            "Справочник regions не позволил определить region_id Свердловской области. "
+            "Проверка выполнена по резервному точному списку городов и не должна "
+            "считаться окончательной до выяснения структуры regions."
+        )
+    elif not candidates:
+        conclusion = (
+            "region_id Свердловской области найден, но АЗС с этим region_id не найдено. "
+            "Нужно проверить изменение структуры списка stations."
+        )
+    elif effective_records:
+        conclusion = (
+            "Статус В ПУТИ в API Газпромнефти существует: найдены записи, где "
+            "топливо отсутствует, но delivery имеет положительное значение."
         )
     elif positive_records:
         conclusion = (
-            "Положительные значения delivery найдены, но не в сочетании, "
-            "которое текущий бот считает статусом В ПУТИ. "
-            "Нужно сравнить новую логику сайта с логикой бота."
+            "Положительные значения delivery найдены, но не в сочетании, которое "
+            "текущий бот считает статусом В ПУТИ. Нужно сравнить новую логику сайта "
+            "с логикой бота."
         )
     elif delivery_key_present == 0 and total_fuel_records > 0:
         conclusion = (
@@ -806,9 +900,10 @@ def run_sverdlovsk_scan():
         )
     else:
         conclusion = (
-            "Ключ delivery в API присутствует, но положительных значений сейчас "
-            "не найдено. Это не доказывает удаление статуса В ПУТИ: возможно, "
-            "на момент проверки ни по одной АЗС области не было топлива в доставке."
+            "Все АЗС, отобранные по точному region_id Свердловской области, проверены. "
+            "Ключ delivery в API присутствует, но положительных значений сейчас не найдено. "
+            "Это не доказывает удаление статуса В ПУТИ, однако подтверждает, что в момент "
+            "этого среза ни одна проверенная АЗС области не отдавала delivery как В ПУТИ."
         )
 
     cities = sorted(
@@ -821,16 +916,20 @@ def run_sverdlovsk_scan():
 
     return {
         "ok": True,
-        "scan": "sverdlovsk_oblast_delivery_status",
+        "scan": "sverdlovsk_oblast_delivery_status_v2",
         "checked_at": datetime.now(LOCAL_TZ).strftime("%d.%m.%Y %H:%M:%S"),
         "elapsed_seconds": round(time.monotonic() - started, 2),
         "timed_out": timed_out,
         "total_stations_received_from_gpn": len(all_stations),
+        "regions_received_from_gpn": regions_received,
+        "sverdlovsk_region_ids": sorted(region_ids),
+        "sverdlovsk_region_matches": region_matches,
+        "candidate_strategy": candidate_strategy,
         "sverdlovsk_candidates": len(candidates),
         "stations_checked": len(checked),
-        "candidate_strategy": candidate_strategy,
         "filter_methods": dict(filter_methods),
         "cities_checked": cities,
+        "stations_selected": selected_stations,
         "fuel_records_checked": total_fuel_records,
         "delivery_key_present_records": delivery_key_present,
         "delivery_value_counts": dict(delivery_values),
@@ -841,12 +940,14 @@ def run_sverdlovsk_scan():
         "effective_in_transit_records": effective_records,
         "tracked_fuels_in_transit_records": tracked_effective_records,
         "errors_count": len(errors),
-        "errors": errors[:50],
+        "errors": errors[:100],
         "session_attempts": prime_info["attempts"],
         "conclusion": conclusion,
         "note": (
             "Диагностический маршрут ничего не отправляет в MAX и не меняет "
-            "обычный мониторинг АЗС 062, 065, 066 и 111."
+            "обычный мониторинг АЗС 062, 065, 066 и 111. Основной фильтр этой "
+            "версии — точное совпадение station.region_id со Свердловской областью "
+            "из справочника regions самого API GPN."
         ),
     }
 
